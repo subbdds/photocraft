@@ -333,6 +333,25 @@ fn rotation_keeps_the_colour_of_a_soft_edged_sprite() {
 }
 
 #[test]
+fn bicubic_one_pixel_round_trip_preserves_detail_along_the_unscaled_axis() {
+    let mut src = rgba();
+    let bounds = Rect::new(-16, 24, 48, 88);
+    for y in bounds.y0..bounds.y1 {
+        let gray = if y % 2 == 0 { 0.25 } else { 0.75 };
+        src.fill_rect(Rect::new(bounds.x0, y, bounds.x1, y + 1), &[gray, gray, gray, 1.0]);
+    }
+
+    let from = [f64::from(bounds.x0), f64::from(bounds.y0), f64::from(bounds.x1), f64::from(bounds.y1)];
+    let [x0, y0, x1, y1] = from;
+    let grow = Homography::rect_to_quad(from, [[x0, y0], [x1 + 1.0, y0], [x1 + 1.0, y1], [x0, y1]]).unwrap();
+    let grown = warp_surface(&src, bounds, &grow, Interp::Bicubic).unwrap();
+    let restored = warp_surface(&grown, grown.content_bounds(), &grow.inverse().unwrap(), Interp::Bicubic).unwrap();
+
+    assert_eq!(restored.content_bounds(), bounds);
+    assert_eq!(restored.read_region(bounds), src.read_region(bounds));
+}
+
+#[test]
 fn large_downscale_is_prefiltered() {
     // A 1px checkerboard shrunk 8× must come out ~50% grey, not aliased black/white.
     let mut s = rgba();

@@ -12,7 +12,7 @@ pub use photocraft_geom::Interpolation as Interp;
 use photocraft_geom::Rect;
 use photocraft_raster::{Interrupt, Surface};
 
-use crate::resample::{Resample, resize_surface};
+use crate::resample::{Resample, keys_weight, resize_surface};
 
 /// 3×3 projective matrix, row-major: `[x', y', w'] = H · [x, y, 1]`.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -142,6 +142,39 @@ pub(crate) fn bicubic(t: f64) -> [f64; 4] {
     let near = |x: f64| (A + 2.0) * x * x * x - (A + 3.0) * x * x + 1.0;
     let far = |x: f64| A * (x * x * x - 5.0 * x * x + 8.0 * x - 4.0);
     [far(1.0 + t), near(t), near(1.0 - t), far(2.0 - t)]
+}
+
+/// Filter stretches for an axis-aligned reduction we can sample in one pass. Each axis uses
+/// its own scale, and limiting the stretch to 2 keeps the filter to at most eight taps per axis.
+fn reduction_stretch(h: &Homography) -> Option<(f64, f64)> {
+    let [a, b, _, d, e, _, g, k, w] = h.0;
+    if b != 0.0 || d != 0.0 || g != 0.0 || k != 0.0 {
+        return None;
+    }
+    let (sx, sy) = ((a / w).abs(), (e / w).abs());
+    if sx.is_finite() && sy.is_finite() && (0.5..1.0).contains(&sx.min(sy)) { Some((sx.recip().max(1.0), sy.recip().max(1.0))) } else { None }
+}
+
+fn bicubic_taps(u: f64, stretch: f64) -> impl Iterator<Item = (i32, f64)> + Clone {
+    let mut weights = [0.0; 8];
+    let base = u.floor();
+    let phase = u - base;
+    let (start, count) = if stretch == 1.0 {
+        weights[..4].copy_from_slice(&bicubic(phase));
+        (-1, 4)
+    } else {
+        let start = (phase - 2.0 * stretch).floor() as i32 + 1;
+        let count = ((phase + 2.0 * stretch).ceil() as i32 - start) as usize;
+        for (i, weight) in weights[..count].iter_mut().enumerate() {
+            *weight = keys_weight((phase - f64::from(start + i as i32)) / stretch, -0.75);
+        }
+        let total: f64 = weights[..count].iter().sum();
+        for weight in &mut weights[..count] {
+            *weight /= total;
+        }
+        (start, count)
+    };
+    (start..).zip(weights).take(count).map(move |(offset, weight)| ((base as i32).saturating_add(offset), weight))
 }
 
 /// Warp `src` (its content inside `src_rect`) by `h` (source → destination document space).
@@ -554,10 +587,13 @@ fn warp(
     interp: Interp,
     clip: Option<Rect>,
     ctl: &Interrupt,
-    crop_bilinear: bool,
+    perspective_crop: bool,
     canvas: Option<Rect>,
 ) -> Result<Surface, photocraft_raster::AllocationError> {
-    let crop_bilinear = crop_bilinear && interp == Interp::Bilinear;
+    // Sample modest axis-aligned reductions at the final destination phase. Resizing about the
+    // document origin and then interpolating again at the actual transform offset blurs detail.
+    let stretch = if interp == Interp::Bicubic && !perspective_crop { reduction_stretch(h) } else { None };
+    let crop_bilinear = perspective_crop && interp == Interp::Bilinear;
     let mut fmt = src.format();
     let converted;
     let mut src = if fmt.alpha {
@@ -573,8 +609,8 @@ fn warp(
     }
     let mut h = *h;
     let mut src_rect = src_rect;
-    // Pre-reduce for large downscales (bicubic alone aliases below ~50%). With a clip, the scale
-    // that matters is the one at the source point landing in the clip's centre.
+    // For stronger reductions and non-axis-aligned warps, estimate the prefilter scale near
+    // the centre of the source, or at the source point landing in the clip's centre.
     let (cx, cy) = match clip.and_then(|c| Some((c, h.inverse()?))) {
         Some((c, inv)) => inv.apply((c.x0 as f64 + c.x1 as f64) / 2.0, (c.y0 as f64 + c.y1 as f64) / 2.0),
         None => ((f64::from(src_rect.x0) + f64::from(src_rect.x1)) / 2.0, (f64::from(src_rect.y0) + f64::from(src_rect.y1)) / 2.0),
@@ -586,7 +622,7 @@ fn warp(
     // 4×4 kernel at 50 % aliased (Photoshop 27.11 Free Transform, 50 % of an impulse image).
     // Free Transform's Bilinear samples directly (exact at 50 % without a prefilter).
     // Perspective Crop's Bilinear reduction is averaged per output pixel below.
-    if interp == Interp::Bicubic && scale < 0.999 && scale > 0.0 {
+    if interp == Interp::Bicubic && stretch.is_none() && scale < 0.999 && scale > 0.0 {
         let f = scale.max(1.0 / 64.0);
         // With the document's canvas, the pre-reduction repeats its edge instead of mixing in the
         // default pixel, so a quad that touches the canvas keeps its edge colour and opacity (#18072);
@@ -674,10 +710,11 @@ fn warp(
             return Ok(None);
         }
         let fp: Vec<(f64, f64)> = poly.iter().map(|&(x, y)| inv.apply(x, y)).collect();
-        let fx0 = (fp.iter().map(|c| c.0).fold(f64::MAX, f64::min).floor() as i32).saturating_sub(3);
-        let fy0 = (fp.iter().map(|c| c.1).fold(f64::MAX, f64::min).floor() as i32).saturating_sub(3);
-        let fx1 = (fp.iter().map(|c| c.0).fold(f64::MIN, f64::max).ceil() as i32).saturating_add(3);
-        let fy1 = (fp.iter().map(|c| c.1).fold(f64::MIN, f64::max).ceil() as i32).saturating_add(3);
+        let pad = if stretch.is_some() { 5 } else { 3 };
+        let fx0 = (fp.iter().map(|c| c.0).fold(f64::MAX, f64::min).floor() as i32).saturating_sub(pad);
+        let fy0 = (fp.iter().map(|c| c.1).fold(f64::MAX, f64::min).floor() as i32).saturating_sub(pad);
+        let fx1 = (fp.iter().map(|c| c.0).fold(f64::MIN, f64::max).ceil() as i32).saturating_add(pad);
+        let fy1 = (fp.iter().map(|c| c.1).fold(f64::MIN, f64::max).ceil() as i32).saturating_add(pad);
         // Without a one-signed forward w, a tile straddling the inverse horizon has no bounded footprint.
         let straddles = side.is_none() && wc.iter().any(|w| *w <= 0.0) && wc.iter().any(|w| *w >= 0.0);
         let foot = if straddles { src_rect } else { Rect::new(fx0, fy0, fx1, fy1).intersect(&src_rect) };
@@ -724,6 +761,7 @@ fn warp(
         let extent = |e: f64| if e.is_finite() && e > 1e-12 { e } else { 1.0 };
         let foot_u = extent((dx.0 - o.0).abs() + (dy.0 - o.0).abs());
         let foot_v = extent((dx.1 - o.1).abs() + (dy.1 - o.1).abs());
+        let (margin_u, margin_v) = stretch.map_or((0.5, 0.5), |(sx, sy)| (sx * 0.5, sy * 0.5));
         let w = t.width() as usize;
         let len = w.checked_mul(t.height() as usize).and_then(|v| v.checked_mul(n)).ok_or(photocraft_raster::AllocationError::SizeOverflow)?;
         let bytes = len.checked_mul(std::mem::size_of::<f32>()).ok_or(photocraft_raster::AllocationError::SizeOverflow)?;
@@ -741,7 +779,12 @@ fn warp(
                 let (u, v) = inv.apply(x as f64 + 0.5, y as f64 + 0.5);
                 let (u, v) = (u - 0.5, v - 0.5);
                 let crop = if crop_bilinear { crop_bilinear_plan(&inv, x, y, src_rect)? } else { None };
-                if crop.is_none() && (u < src_rect.x0 as f64 - 1.0 || v < src_rect.y0 as f64 - 1.0 || u > src_rect.x1 as f64 || v > src_rect.y1 as f64) {
+                if crop.is_none()
+                    && (u < src_rect.x0 as f64 - 0.5 - margin_u
+                        || v < src_rect.y0 as f64 - 0.5 - margin_v
+                        || u > src_rect.x1 as f64 - 0.5 + margin_u
+                        || v > src_rect.y1 as f64 - 0.5 + margin_v)
+                {
                     continue;
                 }
                 if let Some(plan) = crop {
@@ -776,13 +819,13 @@ fn warp(
                         }
                     }
                     Interp::Bicubic => {
-                        let (ix, iy) = (u.floor() as i32, v.floor() as i32);
-                        let (wx, wy) = (bicubic(u - ix as f64), bicubic(v - iy as f64));
-                        for (j, wyj) in wy.iter().enumerate() {
-                            for (i, wxi) in wx.iter().enumerate() {
-                                let k = wxi * wyj;
+                        let (sx, sy) = stretch.unwrap_or((1.0, 1.0));
+                        let wx = bicubic_taps(u, sx);
+                        for (iy, wy) in bicubic_taps(v, sy) {
+                            for (ix, wx) in wx.clone() {
+                                let k = wx * wy;
                                 for (c, s) in acc.iter_mut().enumerate().take(n) {
-                                    *s += clamped(ix - 1 + i as i32, iy - 1 + j as i32, c) * k;
+                                    *s += clamped(ix, iy, c) * k;
                                 }
                             }
                         }
