@@ -7,7 +7,7 @@
 //! bounded by the tile working set. Large reductions are pre-filtered with a proper resize first,
 //! so shrinking a layer doesn't alias.
 
-use photocraft_color::PixelFormat;
+use photocraft_color::{PixelFormat, SampleType};
 pub use photocraft_geom::Interpolation as Interp;
 use photocraft_geom::Rect;
 use photocraft_raster::{Interrupt, Surface};
@@ -668,6 +668,11 @@ fn warp(
     }
     let n = fmt.channels();
     let a = n - 1;
+    let alpha_scale = match fmt.sample {
+        SampleType::U8 => Some(f32::from(u8::MAX)),
+        SampleType::U16 => Some(f32::from(u16::MAX)),
+        SampleType::F32 => None,
+    };
     let tile_count = dst.tiles().count();
     let tile_bytes = tile_count.checked_mul(std::mem::size_of::<Rect>()).ok_or(photocraft_raster::AllocationError::SizeOverflow)?;
     let mut tiles = Vec::new();
@@ -841,8 +846,10 @@ fn warp(
                         *s *= cu * cv;
                     }
                 }
-                let al = acc[a].clamp(0.0, 1.0);
-                if al <= 0.0 {
+                let al = acc[a].clamp(0.0, 1.0) as f32;
+                // Match integer sample encoding. A faint edge that rounds to zero alpha must
+                // also leave RGB clear, or its hidden colour extends the next transform's bounds.
+                if al <= 0.0 || alpha_scale.is_some_and(|scale| al * scale + 0.5 < 1.0) {
                     continue;
                 }
                 any = true;
@@ -854,7 +861,7 @@ fn warp(
                     // colours retain their signed/HDR range.
                     outp[o + c] = (acc[c] / acc[a]) as f32;
                 }
-                outp[o + a] = al as f32;
+                outp[o + a] = al;
             }
         }
         photocraft_raster::scratch::give(px);
